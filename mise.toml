@@ -1,0 +1,93 @@
+# AccessSlice development environment for a Windows VM (local only,
+# git-ignored). First run, from an elevated terminal:
+#
+#   mise trust
+#   mise install
+#   mise run bootstrap
+#
+# Then open each slicer once so it writes its preset folders.
+
+[tools]
+python = "3.13"
+uv = "latest"
+
+[env]
+_.python.venv = { path = ".venv", create = true }
+PYTHONUTF8 = "1"
+
+# --- Setup ------------------------------------------------------------
+
+[tasks.setup]
+description = "Install pywebview and PyInstaller into .venv"
+# uv pip, not pip: a venv made by uv has no pip in it.
+run = "uv pip install --upgrade pywebview pyinstaller"
+
+[tasks."setup:slicers"]
+description = "Install the slicers and Inno Setup with winget (run elevated)"
+shell = "powershell -NoProfile -Command"
+run = '''
+$ids = 'Bambulab.Bambustudio', 'Prusa3D.PrusaSlicer', 'Creality.CrealityPrint', 'SoftFever.OrcaSlicer', 'JRSoftware.InnoSetup'
+foreach ($id in $ids) {
+  winget list --id $id -e --accept-source-agreements | Out-Null
+  if ($LASTEXITCODE -eq 0) { Write-Host "$id is already installed"; continue }
+  Write-Host "Installing $id"
+  winget install --id $id -e --silent --accept-package-agreements --accept-source-agreements
+  if ($LASTEXITCODE -ne 0) { throw "$id failed to install (exit code $LASTEXITCODE)" }
+}
+'''
+
+[tasks."upgrade:slicers"]
+description = "Upgrade everything winget manages to the latest version"
+shell = "powershell -NoProfile -Command"
+run = "winget upgrade --all --silent --accept-package-agreements --accept-source-agreements"
+
+[tasks.bootstrap]
+description = "Python packages, slicers and Inno Setup"
+depends = ["setup", "setup:slicers"]
+
+# --- Running ----------------------------------------------------------
+
+[tasks.dev]
+description = "Run AccessSlice in the browser (development mode)"
+run = "python app/accessslice.py"
+
+[tasks.window]
+description = "Run AccessSlice in its own window, like the installed program"
+run = "python app/accessslice_window.py"
+
+# --- Tests ------------------------------------------------------------
+
+[tasks.test]
+description = "The full test suite"
+run = "python -m unittest discover -s tests -v"
+
+[tasks."test:one"]
+description = "Chosen tests, e.g. mise run test:one tests.test_engine"
+run = "python -m unittest -v"
+
+[tasks."test:packaged"]
+description = "Drive the built AccessSlice.exe"
+run = "python -m unittest tests.test_packaged -v"
+
+# --- Packaging --------------------------------------------------------
+
+[tasks.build]
+description = "PyInstaller bundle and installer"
+run = "python packaging/build.py"
+
+[tasks."build:bundle"]
+description = "PyInstaller bundle only"
+run = "python packaging/build.py --bundle"
+
+[tasks."build:unsigned"]
+description = "Bundle and installer, ignoring signing.json"
+run = "python packaging/build.py --unsigned"
+
+[tasks.icon]
+description = "Redraw packaging/accessslice.ico"
+run = "python packaging/make_icon.py"
+
+[tasks.clean]
+description = "Delete the packaging outputs"
+shell = "powershell -NoProfile -Command"
+run = "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue packaging/build, packaging/dist, packaging/output"
