@@ -98,7 +98,8 @@ class BackendSurfaceTests(SandboxCase):
         oc = self.orca.compat
         self.assertEqual(oc.series("OrcaSlicer-2.4.2"), "2.4")
         self.assertIsNone(oc.unverified_note("OrcaSlicer-2.4.2", "x"))
-        self.assertIn("2.5", oc.unverified_note("OrcaSlicer-2.5.0", "x"))
+        self.assertIsNone(oc.unverified_note("OrcaSlicer-2.5.4", "x"))
+        self.assertIn("2.6", oc.unverified_note("OrcaSlicer-2.6.0", "x"))
         # Another program's stamp is no claim at all.
         self.assertEqual(oc.series("BambuStudio-02.08.02.61"), "")
         self.assertIsNone(oc.unverified_note("BambuStudio-02.08.02.61", "x"))

@@ -34,6 +34,21 @@ Facts probed 2026-09-02 (docs\\log.md):
   --load-settings are fully resolved (inheritance flattened) and
   carry the header keys the loader checks: type, name, from,
   instantiation, and compatible_printers naming the printer.
+
+Probed 2026-12-22 with OrcaSlicer 2.5.4:
+
+- A release ships no profile JSON: each vendor is one packed file,
+  <Vendor>.opc, in resources\profiles\ and %APPDATA%\OrcaSlicer\
+  system\ (read by orca_opc.py). The resources\profiles\<Vendor>\
+  folders keep only pictures (and BBL\filament\ four lookup tables).
+  Presets gained "includes" (G-code templates layered after the
+  parent). Files stamp Application "BambuStudio-02.08.01.55" plus
+  OrcaSlicer 2.5.4. Plates are laid width x 1.2 apart, not 1.25.
+- The engine refuses a project whose print_compatible_printers does
+  not name its printer ("process not compatible with printer"), so a
+  preset switch carries that list (FamilyProfiles.preset_meta); and a
+  printer's default_print_profile / printer_model are bookkeeping the
+  resolver drops, read separately. Both gaps predate 2.5.
 """
 
 import json
@@ -48,6 +63,7 @@ import build_job
 import edit_bambu_3mf as engine
 import geometry
 import newjob
+import orca_opc
 import profiles
 import step_mesh
 from errors import ProjectError
@@ -58,6 +74,9 @@ from slicer_project import ProjectSession
 # needs about five minutes just to import a 23-million-triangle STL
 # (Skyward Dragon, 2026-09-25), and the old 300 s stopped it.
 EXPORT_TIMEOUT_S = 60 * 60
+# OrcaSlicer's vendor-neutral filaments ("Generic PLA @System"), which
+# other vendors' presets build on.
+SHARED_FILAMENT_VENDOR = "OrcaFilamentLibrary"
 _NOZZLE_TAIL = re.compile(r"\s+\d+(\.\d+)?\s+nozzle\s*$")
 
 
@@ -107,30 +126,103 @@ class FamilyProfiles:
     def __init__(self, flavour):
         self.flavour = flavour
 
+    # Two library layouts. Up to OrcaSlicer 2.4 every vendor is a JSON
+    # folder, <install>\resources\profiles\<Vendor>\{machine,process,
+    # filament}. From 2.5 a release ships one packed file per vendor
+    # instead, <Vendor>.opc (orca_opc.py), next to folders that hold
+    # only pictures; the installed vendors are then the .opc files in
+    # %APPDATA%\OrcaSlicer\system\, which Orca also updates there.
+
     def vendors(self, slicer_exe):
-        """Installed vendors (the folders under the config's system\\
-        folder), else the flavour's defaults, else every vendor
-        shipped - only those with a profile folder in the install."""
-        shipped = Path(slicer_exe).parent / "resources" / "profiles" \
-            if slicer_exe else None
+        """Installed vendors (the folders or .opc files under the
+        config's system\\ folder), else the flavour's defaults, else
+        every vendor shipped - only those the install has presets for
+        (a JSON profile folder or a .opc file)."""
+        shipped = self._shipped(slicer_exe)
         root = self.flavour.appdata_root()
         found = []
         if root and (root / "system").is_dir():
-            found = sorted(p.name for p in (root / "system").iterdir()
-                           if p.is_dir())
+            found = sorted({p.stem if p.suffix.lower() == ".opc"
+                            else p.name
+                            for p in (root / "system").iterdir()
+                            if p.is_dir() or p.suffix.lower() == ".opc"})
         if not found:
             found = list(self.flavour.default_vendors)
         if shipped and shipped.is_dir():
-            found = [v for v in found if (shipped / v).is_dir()] or [
+            found = [v for v in found if self._shipped_has(shipped, v)] or [
                 p.name for p in sorted(shipped.iterdir())
-                if p.is_dir() and (p / "machine").is_dir()][:1]
+                if p.is_dir() and (p / "machine").is_dir()][:1] or [
+                p.stem for p in sorted(shipped.glob("*.opc"))][:1]
         return found
 
+    @staticmethod
+    def _shipped(slicer_exe):
+        return (Path(slicer_exe).parent / "resources" / "profiles"
+                if slicer_exe else None)
+
+    @staticmethod
+    def _shipped_has(shipped, vendor):
+        return ((shipped / vendor).is_dir()
+                or (shipped / f"{vendor}.opc").is_file())
+
+    @staticmethod
+    def _json_root(slicer_exe, vendor):
+        """A vendor's JSON profile folder (2.4 and earlier), or None.
+        A 2.5 install keeps the folder for its pictures, and BBL's
+        filament\\ for four lookup tables (colour codes, name maps) that
+        are not presets - so only a machine\\ or process\\ folder counts."""
+        root = profiles.library_root(slicer_exe, vendor)
+        if root is not None and ((root / "machine").is_dir()
+                                 or (root / "process").is_dir()):
+            return root
+        return None
+
+    def _opc_file(self, slicer_exe, vendor):
+        """A vendor's .opc file: the copy in the config folder (Orca's
+        own updates land there) before the install's, or None."""
+        root = self.flavour.appdata_root()
+        candidates = []
+        if root:
+            candidates.append(root / "system" / f"{vendor}.opc")
+        shipped = self._shipped(slicer_exe)
+        if shipped:
+            candidates.append(shipped / f"{vendor}.opc")
+        for path in candidates:
+            if path.is_file():
+                return path
+        return None
+
+    def opc_library(self, slicer_exe):
+        """The packed (2.5+) library, or None when the slicer has JSON
+        profile folders - those still win, so 2.4 reads as before."""
+        vendors = self.vendors(slicer_exe)
+        if any(self._json_root(slicer_exe, v) for v in vendors):
+            return None
+        paths = [p for p in (self._opc_file(slicer_exe, v) for v in vendors)
+                 if p is not None]
+        if not paths:
+            return None
+        # inherits/includes may cross files (Custom filaments build on
+        # OrcaFilamentLibrary's "@System" ones), so the shared filament
+        # library is searched after the installed vendors even when it
+        # is not one of them. The install ships a file for every vendor
+        # Orca knows (about 60); only these are ever read.
+        shared = self._opc_file(slicer_exe, SHARED_FILAMENT_VENDOR)
+        if shared is not None and shared not in paths:
+            paths.append(shared)
+        return orca_opc.OpcLibrary(paths)
+
     def library_root(self, slicer_exe):
+        """The JSON profile folder, else the .opc file, the presets come
+        from (only its being None matters to callers)."""
         for vendor in self.vendors(slicer_exe):
-            root = profiles.library_root(slicer_exe, vendor)
+            root = self._json_root(slicer_exe, vendor)
             if root is not None:
                 return root
+        for vendor in self.vendors(slicer_exe):
+            path = self._opc_file(slicer_exe, vendor)
+            if path is not None:
+                return path
         return None
 
     def user_library_root(self):
@@ -140,6 +232,12 @@ class FamilyProfiles:
         return None
 
     def list_presets(self, slicer_exe, scope):
+        library = self.opc_library(slicer_exe)
+        if library is not None:
+            try:
+                return library.names(scope)
+            except orca_opc.OpcError:
+                return []
         names = []
         for vendor in self.vendors(slicer_exe):
             try:
@@ -155,6 +253,9 @@ class FamilyProfiles:
         return profiles.list_user_presets(scope, root=self.user_library_root())
 
     def resolve_preset(self, slicer_exe, scope, name):
+        library = self.opc_library(slicer_exe)
+        if library is not None:
+            return self._resolve_packed(library, scope, name)
         last = None
         for vendor in self.vendors(slicer_exe):
             try:
@@ -167,7 +268,103 @@ class FamilyProfiles:
             str(last) if last else
             f"No preset library was found for {self.flavour.display_name}.")
 
+    def _resolve_packed(self, library, scope, name, _depth=0):
+        """resolve_preset over the .opc library: the user's own saved
+        presets (still JSON) first, their chains leading into it."""
+        if _depth > 10:
+            raise profiles.ProfileError(
+                f"Inheritance chain too deep for {name}.")
+        path = profiles._user_index(scope, self.user_library_root()).get(name)
+        if path is not None:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                raise profiles.ProfileError(
+                    f"Could not read preset {name}: {e}")
+            merged = {}
+            if data.get("inherits"):
+                merged.update(self._resolve_packed(
+                    library, scope, data["inherits"], _depth + 1))
+            merged.update({k: v for k, v in data.items()
+                           if k not in profiles.META_KEYS})
+            return merged
+        try:
+            return library.layers(scope, name, profiles.META_KEYS)
+        except KeyError as e:
+            raise profiles.ProfileError(
+                f"No {scope} preset named {e.args[0]} in the library or "
+                "among your own saved presets.")
+        except RecursionError as e:
+            raise profiles.ProfileError(str(e))
+        except orca_opc.OpcError as e:
+            raise profiles.ProfileError(
+                f"{self.flavour.display_name}'s preset library could not "
+                f"be read: {e}")
+
+    # Bookkeeping that resolve_preset drops (profiles.META_KEYS) but a
+    # project must follow when its preset changes: OrcaSlicer's engine
+    # refuses to slice when the project's print_compatible_printers
+    # does not name its printer ("process not compatible with
+    # printer"), and printer_model says which printer a file is for.
+    CARRIED_META = ("compatible_printers", "compatible_printers_condition",
+                    "printer_model", "printer_variant")
+
+    def _raw_preset(self, slicer_exe, scope, name):
+        """One preset's own entries (no inheritance), or None: the
+        user's saved presets, then the packed library, then the JSON
+        folders."""
+        path = profiles._user_index(scope, self.user_library_root()).get(name)
+        if path is None:
+            library = self.opc_library(slicer_exe)
+            if library is not None:
+                try:
+                    return library.find(scope, name)
+                except orca_opc.OpcError:
+                    return None
+            for vendor in self.vendors(slicer_exe):
+                root = profiles.library_root(slicer_exe, vendor)
+                if root is None:
+                    continue
+                path = profiles._folder_index(
+                    str(root / profiles.SCOPE_FOLDERS[scope])).get(name)
+                if path is not None:
+                    break
+        if path is None:
+            return None
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def preset_meta(self, slicer_exe, scope, name, keys=None):
+        """The CARRIED_META keys (or the given keys) a preset ends up
+        with - the nearest one along its inherits chain wins; {} when
+        none is found."""
+        keys = self.CARRIED_META if keys is None else tuple(keys)
+        meta = {}
+        seen = set()
+        while name and name not in seen and len(seen) <= 10:
+            seen.add(name)
+            data = self._raw_preset(slicer_exe, scope, name)
+            if data is None:
+                break
+            for key in keys:
+                if key not in meta and data.get(key) not in (None, "", []):
+                    meta[key] = data[key]
+            name = data.get("inherits")
+        return meta
+
     def scope_of(self, slicer_exe, key):
+        library = self.opc_library(slicer_exe)
+        if library is not None:
+            try:
+                scopes = library.scopes(profiles.META_KEYS)
+            except orca_opc.OpcError:
+                scopes = {}
+            if key in scopes:
+                return scopes[key]
+            # Unknown to the library: profiles' prefix fallback.
+            return profiles.scope_of(None, key)
         vendors = self.vendors(slicer_exe)
         return profiles.scope_of(slicer_exe, key,
                                  vendor=vendors[0] if vendors else "BBL")
@@ -265,8 +462,17 @@ class FamilyNewJob:
 
     def _default_profiles(self, exe, printer_name):
         machine = self.profiles.resolve_preset(exe, "machine", printer_name)
-        process = str(machine.get("default_print_profile") or "").strip()
-        filament = machine.get("default_filament_profile") or ""
+        # The printer's own defaults are bookkeeping resolve_preset drops
+        # (profiles.META_KEYS); read them from the preset chain. Without
+        # them the name match below took "@BBL A1" presets for the A1
+        # mini, whose own are "@BBL A1M" (2026-12-22).
+        defaults = self.profiles.preset_meta(
+            exe, "machine", printer_name,
+            keys=("default_print_profile", "default_filament_profile"))
+        process = str(defaults.get("default_print_profile")
+                      or machine.get("default_print_profile") or "").strip()
+        filament = (defaults.get("default_filament_profile")
+                    or machine.get("default_filament_profile") or "")
         if isinstance(filament, list):
             filament = filament[0] if filament else ""
         filament = str(filament).strip().strip('"')
@@ -331,6 +537,14 @@ class FamilyNewJob:
                 data.setdefault("instantiation", "true")
                 if kind != "machine":
                     data["compatible_printers"] = [printer_name]
+                else:
+                    # resolve_preset drops these as bookkeeping; without
+                    # them the built project's printer_model is empty.
+                    meta = self.profiles.preset_meta(exe, "machine",
+                                                     printer_name)
+                    for key in ("printer_model", "printer_variant"):
+                        if key in meta:
+                            data[key] = meta[key]
                 path = staging / f"{kind}.json"
                 path.write_text(json.dumps(data, indent=1), encoding="utf-8")
                 files[kind] = path

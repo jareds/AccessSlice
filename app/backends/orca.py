@@ -6,6 +6,10 @@ docs\\log.md: OrcaSlicer 2.4.2, installed vendors read from
 %APPDATA%\\OrcaSlicer\\user\\default\\, files stamped with a separate
 "OrcaSlicer" version metadata. On Edis's machine Orca's Bambu profiles
 cover the X1C (no H2C profile in 2.4.2).
+
+OrcaSlicer 2.5 (verified with 2.5.4, 2026-12-22) ships its system
+presets packed, one <Vendor>.opc file each (orca_opc.py), instead of
+the JSON folders; orca_family.FamilyProfiles reads either layout.
 """
 
 import orca_family
@@ -24,8 +28,8 @@ FLAVOUR = orca_family.Flavour(
     appdata_names=["OrcaSlicer"],
     default_vendors=["BBL"],
     version_marker=("metadata", "OrcaSlicer"),
-    verified_series=("2.4",),
-    verified_text="OrcaSlicer 2.4",
+    verified_series=("2.4", "2.5"),
+    verified_text="OrcaSlicer 2.4 and 2.5",
     texts=orca_texts,
 )
 

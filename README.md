@@ -115,7 +115,7 @@ The details and sources are in `docs/printer-compatibility.md`.
 - **Windows 10 or 11, 64-bit.**
 - **Your printer's slicer**, installed in its standard place: Bambu
   Studio, PrusaSlicer, Creality Print (version 7 is tested), OrcaSlicer
-  or Anycubic Slicer Next. AccessSlice uses its slicing engine and
+  (versions 2.4 and 2.5 are tested) or Anycubic Slicer Next. AccessSlice uses its slicing engine and
   its printer and filament profiles. The setup wizard tells you where
   to download it.
 - **A screen reader** if you use one. AccessSlice is tested with NVDA.

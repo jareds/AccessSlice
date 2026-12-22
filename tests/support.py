@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import urllib.parse
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1057,6 +1058,240 @@ def make_fake_orca(sandbox):
     (user / "process" / "My Orca draft.json").write_text(json.dumps({
         "name": "My Orca draft", "type": "process", "from": "User",
         "inherits": "0.20mm Standard @BBL X1C", "wall_loops": "5"}),
+        encoding="utf-8")
+    return exe
+
+
+# ------------------------------------- OrcaSlicer 2.5's packed presets
+
+# Option types as OrcaSlicer's Config.hpp numbers them (orca_opc.py).
+OPC_FLOAT, OPC_INT, OPC_STRING, OPC_PERCENT, OPC_FLOAT_OR_PERCENT = 1, 2, 3, 4, 5
+OPC_POINT, OPC_POINT3, OPC_BOOL, OPC_ENUM = 6, 7, 8, 9
+OPC_VECTOR = 0x4000
+OPC_NIL = object()          # a nullable list's empty slot
+
+
+def _opc_str(text):
+    raw = text.encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def _opc_strs(items):
+    return struct.pack("<Q", len(items)) + b"".join(_opc_str(s) for s in items)
+
+
+def _opc_scalar(base, value):
+    nan = float("nan")
+    if base == OPC_FLOAT or base == OPC_PERCENT:
+        return struct.pack("<d", nan if value is OPC_NIL else value)
+    if base == OPC_FLOAT_OR_PERCENT:      # (number, is_percent)
+        if value is OPC_NIL:
+            return struct.pack("<d?", nan, False)
+        return struct.pack("<d?", value[0], value[1])
+    if base == OPC_INT:
+        return struct.pack("<i", 0x7FFFFFFF if value is OPC_NIL else value)
+    if base == OPC_STRING:
+        return _opc_str(value)
+    if base == OPC_BOOL:
+        return bytes([0xFF if value is OPC_NIL else int(bool(value))])
+    if base == OPC_POINT:
+        return struct.pack("<dd", *value)
+    if base == OPC_POINT3:
+        return struct.pack("<ddd", *value)
+    raise ValueError(base)
+
+
+def _opc_value(kind, value, enum_names):
+    base = kind & ~OPC_VECTOR
+    if base == OPC_ENUM:
+        values = value if kind & OPC_VECTOR else [value]
+        out = struct.pack("<I", len(values))
+        for v in values:
+            if v is OPC_NIL:
+                out += struct.pack("<Hi", 0, 0x7FFFFFFF)
+            elif isinstance(v, int):          # an unnamed raw value
+                out += struct.pack("<Hi", 0, v)
+            else:
+                out += struct.pack("<H", enum_names.index(v))
+        return out
+    if kind == OPC_VECTOR | OPC_POINT:        # raw size_t, then doubles
+        return struct.pack("<Q", len(value)) + b"".join(
+            struct.pack("<dd", *p) for p in value)
+    if kind & OPC_VECTOR:
+        return struct.pack("<Q", len(value)) + b"".join(
+            _opc_scalar(base, v) for v in value)
+    return _opc_scalar(base, value)
+
+
+def opc_bytes(vendor, presets, options, version="2.5.0.1", models=(),
+              format_version=2):
+    """A .opc file as OrcaSlicer 2.5 writes it (PresetCacheFormat v2).
+
+    presets: {scope: {name: {"values": {key: value}, "inherits": "",
+    "includes": [], "instantiation": "true", ...}}} for the scopes
+    "process", "filament", "machine". options: {key: type} - every key
+    the presets use, typed with the OPC_* numbers. Values are Python
+    values (floats, ints, strings, (x, y) points, (number, is_percent)
+    pairs, enum names, OPC_NIL), lists for list types. models: printer
+    model names for the vendor map.
+    """
+    keys = list(options)
+    enum_names = [""]
+    for scope_presets in presets.values():
+        for preset in scope_presets.values():
+            for key, value in preset.get("values", {}).items():
+                if options[key] & ~OPC_VECTOR == OPC_ENUM:
+                    for v in (value if isinstance(value, list) else [value]):
+                        if isinstance(v, str) and v not in enum_names:
+                            enum_names.append(v)
+    body = struct.pack("<I", format_version) + _opc_str(vendor) + \
+        _opc_str(version)
+    body += _opc_strs(keys)
+    body += struct.pack("<Q", len(keys)) + b"".join(
+        struct.pack("<H", options[k]) for k in keys)
+    body += _opc_strs(enum_names)
+    # Vendor map: one VendorProfile with its printer models.
+    body += struct.pack("<Q", 1) + _opc_str(vendor)
+    body += _opc_str(vendor) + _opc_str(vendor) + _opc_str("2.5.0") + \
+        _opc_str("") + _opc_str("")
+    body += struct.pack("<Q", len(models))
+    for model in models:
+        body += _opc_str(model) + _opc_str(model) + _opc_str("") + b"\x00"
+        body += _opc_str("family") + _opc_strs(["0.4"])  # variants
+        body += _opc_strs([]) + _opc_strs([])
+        body += b"".join(_opc_str("") for _ in range(9))
+    body += _opc_strs([]) + _opc_strs([])
+    for scope in ("process", "filament", "machine"):
+        table = presets.get(scope, {})
+        body += struct.pack("<I", len(table))
+        for name, preset in table.items():
+            values = preset.get("values", {})
+            body += _opc_str(name) + _opc_str(f"{scope}/{name}.json")
+            body += struct.pack("<I", len(values))
+            for key, value in values.items():
+                body += struct.pack("<H", keys.index(key))
+                body += _opc_value(options[key], value, enum_names)
+            body += _opc_str(preset.get("inherits", ""))
+            body += _opc_strs(preset.get("includes", []))
+            body += _opc_str(preset.get("description", ""))
+            body += _opc_str(preset.get("instantiation", "true"))
+            body += _opc_str(preset.get("setting_id", ""))
+            body += _opc_str(preset.get("filament_id", ""))
+            body += _opc_strs(preset.get("renamed_from", []))
+    body += struct.pack("<Q", 0)                  # parse_errors
+
+    header = b"ZCRO" + struct.pack("<IQI", format_version, len(body),
+                                   zlib.crc32(body) & 0xFFFFFFFF)
+    return header + body
+
+
+# The mini Bambu library of _FAKE_LIBRARY's shape, packed the way
+# OrcaSlicer 2.5 ships it - plus what 2.5 brought: "includes" (G-code
+# templates), an A1 mini whose defaults must not be confused with the
+# A1's, and a vendor-neutral filament library other presets build on.
+_FAKE_OPC_OPTIONS = {
+    "layer_height": OPC_FLOAT, "wall_loops": OPC_INT,
+    "sparse_infill_density": OPC_PERCENT,
+    "printable_area": OPC_VECTOR | OPC_POINT,
+    "printable_height": OPC_FLOAT,
+    "nozzle_diameter": OPC_VECTOR | OPC_FLOAT,
+    "nozzle_temperature": OPC_VECTOR | OPC_INT,
+    "machine_start_gcode": OPC_STRING,
+    "compatible_printers": OPC_VECTOR | OPC_STRING,
+    "printer_model": OPC_STRING, "printer_variant": OPC_STRING,
+    "default_print_profile": OPC_STRING,
+    "default_filament_profile": OPC_VECTOR | OPC_STRING,
+    "filament_type": OPC_VECTOR | OPC_STRING,
+    "filament_z_hop_types": OPC_VECTOR | OPC_ENUM,
+}
+
+A1M = "Bambu Lab A1 mini 0.4 nozzle"
+A1 = "Bambu Lab A1 0.4 nozzle"
+
+_FAKE_OPC_BBL = {
+    "machine": {
+        "fdm_bbl_common": {"instantiation": "false", "values": {
+            "nozzle_diameter": [0.4], "printable_height": 250.0}},
+        "A1 mini start gcode": {"instantiation": "false", "values": {
+            "machine_start_gcode": "G28 ; A1 mini"}},
+        A1M: {"inherits": "fdm_bbl_common",
+              "includes": ["A1 mini start gcode"], "values": {
+                  "printable_area": [(0, 0), (180, 0), (180, 180), (0, 180)],
+                  "printable_height": 180.0,
+                  "printer_model": "Bambu Lab A1 mini",
+                  "printer_variant": "0.4",
+                  "default_print_profile": "0.20mm Standard @BBL A1M",
+                  "default_filament_profile": ["Bambu PLA Basic @BBL A1M"]}},
+        A1: {"inherits": "fdm_bbl_common", "values": {
+            "printable_area": [(0, 0), (256, 0), (256, 256), (0, 256)],
+            "printer_model": "Bambu Lab A1", "printer_variant": "0.4",
+            "default_print_profile": "0.20mm Standard @BBL A1",
+            "default_filament_profile": ["Bambu PLA Basic @BBL A1"]}},
+    },
+    "process": {
+        "fdm_process_common": {"instantiation": "false", "values": {
+            "layer_height": 0.2, "wall_loops": 2,
+            "sparse_infill_density": 15.0}},
+        # Sorted first: a name match alone would pick this for the mini.
+        "0.20mm Standard @BBL A1": {"inherits": "fdm_process_common",
+                                    "values": {"compatible_printers": [A1]}},
+        "0.20mm Standard @BBL A1M": {"inherits": "fdm_process_common",
+                                     "values": {"compatible_printers": [A1M]}},
+        "0.12mm Fine @BBL A1M": {"inherits": "fdm_process_common",
+                                 "values": {"layer_height": 0.12,
+                                            "compatible_printers": [A1M]}},
+    },
+    "filament": {
+        "Bambu PLA Basic @BBL A1M": {"inherits": "Generic PLA @System",
+                                     "values": {"compatible_printers": [A1M],
+                                                "nozzle_temperature": [220]}},
+        "Bambu PLA Basic @BBL A1": {"inherits": "Generic PLA @System",
+                                    "values": {"compatible_printers": [A1]}},
+    },
+}
+
+_FAKE_OPC_LIBRARY = {
+    "filament": {
+        "fdm_filament_common": {"instantiation": "false", "values": {
+            "filament_type": ["PLA"], "nozzle_temperature": [210],
+            "filament_z_hop_types": [OPC_NIL]}},
+        "Generic PLA @System": {"inherits": "fdm_filament_common",
+                                "values": {}},
+    },
+}
+
+
+def make_fake_orca25(sandbox):
+    """A stub OrcaSlicer 2.5 install: resources\\profiles holds BBL.opc
+    and OrcaFilamentLibrary.opc, next to a BBL folder with only a
+    cover picture and filament\\ lookup tables (no presets) - the
+    layout 2.5.4 has. The config folder under sandbox\\AppData has the
+    same two files installed under system\\ and one user preset that
+    builds on the packed library. Point %APPDATA% at sandbox\\AppData."""
+    root = Path(sandbox) / "FakeOrcaSlicer25"
+    exe = root / "orca-slicer.exe"
+    root.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"")
+    shipped = root / "resources" / "profiles"
+    (shipped / "BBL" / "filament").mkdir(parents=True, exist_ok=True)
+    (shipped / "BBL" / "Bambu Lab A1 mini_cover.png").write_bytes(b"")
+    (shipped / "BBL" / "filament" / "filament_name_map.json").write_text(
+        "{}", encoding="utf-8")
+    system = Path(sandbox) / "AppData" / "OrcaSlicer" / "system"
+    system.mkdir(parents=True, exist_ok=True)
+    for vendor, library in (("BBL", _FAKE_OPC_BBL),
+                            ("OrcaFilamentLibrary", _FAKE_OPC_LIBRARY)):
+        data = opc_bytes(vendor, library, _FAKE_OPC_OPTIONS,
+                         models=["Bambu Lab A1 mini"] if vendor == "BBL"
+                         else ())
+        (shipped / f"{vendor}.opc").write_bytes(data)
+        (system / f"{vendor}.opc").write_bytes(data)
+    user = Path(sandbox) / "AppData" / "OrcaSlicer" / "user" / "default"
+    for scope in ("machine", "process", "filament"):
+        (user / scope).mkdir(parents=True, exist_ok=True)
+    (user / "process" / "My A1 mini draft.json").write_text(json.dumps({
+        "name": "My A1 mini draft", "type": "process", "from": "User",
+        "inherits": "0.20mm Standard @BBL A1M", "wall_loops": "5"}),
         encoding="utf-8")
     return exe
 

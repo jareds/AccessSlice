@@ -2374,6 +2374,15 @@ class ProjectSession:
                                                    scope, name)
         except self._profiles.ProfileError as e:
             raise ProjectError(str(e))
+        # The bookkeeping the project must follow (see _write_preset_meta);
+        # only profile modules that know it offer preset_meta.
+        meta = {}
+        preset_meta = getattr(self._profiles, "preset_meta", None)
+        if preset_meta is not None:
+            try:
+                meta = preset_meta(self.slicer_exe, scope, name)
+            except self._profiles.ProfileError:
+                meta = {}
         if scope == "filament":
             ids = self.settings.get("filament_settings_id") or []
             i = filament_index
@@ -2411,7 +2420,7 @@ class ProjectSession:
                        and c.get("filament_index") == filament_index),
             {"kind": "preset", "scope": scope, "name": name,
              "filament_index": filament_index, "values": values,
-             "old": old, "new": name, "label": label},
+             "meta": meta, "old": old, "new": name, "label": label},
         )
         return True
 
@@ -3206,10 +3215,15 @@ class ProjectSession:
             settings["print_settings_id"] = name
             diff[0] = set()
             self._write_preset_values(settings, values, None, n)
+            self._write_preset_meta(settings, change.get("meta") or {}, {
+                "compatible_printers": "print_compatible_printers"})
         elif scope == "machine":
             settings["printer_settings_id"] = name
             diff[n + 1] = set()
             self._write_preset_values(settings, values, None, n)
+            self._write_preset_meta(settings, change.get("meta") or {}, {
+                "printer_model": "printer_model",
+                "printer_variant": "printer_variant"})
         elif scope == "filament":
             i = change["filament_index"]
             ids = settings.get("filament_settings_id")
@@ -3217,6 +3231,26 @@ class ProjectSession:
                 ids[i] = name
             diff[1 + i] = set()
             self._write_preset_values(settings, values, i, n)
+
+    @staticmethod
+    def _write_preset_meta(settings, meta, mapping):
+        """Copy a switched preset's bookkeeping into the project keys
+        that hold it (mapping: preset key -> project key). OrcaSlicer's
+        engine checks print_compatible_printers against the printer
+        before slicing; a stale list from the old preset made it refuse
+        ("process not compatible with printer", 2026-12-22). Like
+        _write_preset_values, only keys already in the project are
+        touched, and a list stays a list."""
+        for preset_key, project_key in mapping.items():
+            if preset_key not in meta or project_key not in settings:
+                continue
+            value = meta[preset_key]
+            if isinstance(settings[project_key], list):
+                settings[project_key] = [str(v) for v in (
+                    value if isinstance(value, list) else [value])]
+            else:
+                settings[project_key] = (str(value[0]) if isinstance(
+                    value, list) and value else str(value))
 
     @staticmethod
     def _write_preset_values(settings, values, filament_index, n):
