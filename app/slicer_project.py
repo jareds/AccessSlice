@@ -40,6 +40,12 @@ import profiles  # noqa: E402
 # re-exported here because this is where everyone historically got it.
 from errors import ProjectError  # noqa: E402,F401
 
+# Plate stride as a multiple of the plate width (see plate_grid):
+# Bambu Studio leaves a quarter of a plate between plates, OrcaSlicer
+# a fifth.
+PLATE_GAP_STUDIO = 1.25
+PLATE_GAP_ORCA = 1.2
+PLATE_GAP_FACTORS = (PLATE_GAP_STUDIO, PLATE_GAP_ORCA)
 
 # ------------------------------------------------------------------ session
 
@@ -449,14 +455,17 @@ class ProjectSession:
     def plate_grid(self):
         """How the plates tile in world coordinates.
 
-        Bambu Studio lays plates in a grid: stride = plate width x 1.25
-        (verified: 320 for 256 mm plates in two real multi-plate
-        projects, 2026-08-27), rows going toward negative Y, with
-        ceil(sqrt(plate count)) columns. The column count is validated
-        against the objects' actual positions; when the best fit still
-        leaves most objects outside their plate, the grid is marked
-        unreliable and everything that depends on plate origins says
-        so instead of guessing.
+        Plates are laid in a grid: stride = plate width x a gap factor,
+        rows going toward negative Y, with ceil(sqrt(plate count))
+        columns. Bambu Studio's factor is 1.25 (verified: 320 for 256 mm
+        plates in two real multi-plate projects, 2026-08-27).
+        OrcaSlicer's is 1.2 (its PartPlate gap is a fifth of a plate,
+        not a quarter), so an Orca-stamped file defaults to that. Both
+        the factor and the column count are validated against the
+        objects' actual positions; when the best fit still leaves most
+        objects outside their plate, the grid is marked unreliable and
+        everything that depends on plate origins says so instead of
+        guessing.
 
         Returns {"stride", "cols", "reliable"}.
         """
@@ -465,14 +474,16 @@ class ProjectSession:
         n = max(len(plates), 1)
         if not size:
             return {"stride": 0.0, "cols": 1, "reliable": n == 1}
-        stride = size[0] * 1.25
+        default_factor = self._plate_gap_factor()
         if n == 1:
-            return {"stride": stride, "cols": 1, "reliable": True}
+            return {"stride": size[0] * default_factor, "cols": 1,
+                    "reliable": True}
 
         world = {o["id"]: (o["x"], o["y"]) for o in self.objects()}
         index_of = {p["id"]: i for i, p in enumerate(plates)}
 
-        def fit(cols):
+        def fit(stride, cols):
+            """(objects within 30 mm of their plate, objects counted)."""
             good = total = 0
             for plate in plates:
                 i = index_of[plate["id"]]
@@ -487,21 +498,39 @@ class ProjectSession:
                         good += 1
             return good, total
 
-        # Studio's own layout is ceil(sqrt(n)) columns; that stays the
-        # answer unless the objects' positions prove another count
-        # STRICTLY better (plates without objects cannot distinguish
-        # layouts, so ties must never override the known rule).
-        best_cols = max(1, math.ceil(math.sqrt(n)))
-        best_good, total = fit(best_cols)
-        for cols in range(1, 13):
-            if cols == best_cols:
-                continue
-            good, _total = fit(cols)
-            if good > best_good:
-                best_cols, best_good = cols, good
+        # The slicer's own layout (its gap factor, ceil(sqrt(n))
+        # columns) stays the answer unless the objects' positions prove
+        # another layout STRICTLY better (more objects on their plate).
+        # A two-plate project usually fits both gap factors - the
+        # difference is a few millimetres per plate - so the program
+        # that wrote the file decides; and plates without objects
+        # cannot distinguish layouts, so ties must never override the
+        # known rule.
+        default_cols = max(1, math.ceil(math.sqrt(n)))
+        factors = [default_factor] + [
+            f for f in PLATE_GAP_FACTORS if f != default_factor]
+        best_stride = size[0] * default_factor
+        best_cols = default_cols
+        best_good, total = fit(best_stride, best_cols)
+        for factor in factors:
+            stride = size[0] * factor
+            for cols in range(1, 13):
+                if (factor, cols) == (default_factor, default_cols):
+                    continue
+                good, _total = fit(stride, cols)
+                if good > best_good:
+                    best_stride, best_cols, best_good = stride, cols, good
         reliable = total == 0 or best_good >= total * 0.6
-        return {"stride": stride, "cols": best_cols,
+        return {"stride": best_stride, "cols": best_cols,
                 "reliable": reliable}
+
+    def _plate_gap_factor(self):
+        """The plate stride as a multiple of the plate width that the
+        program which wrote this file uses (see plate_grid)."""
+        app = getattr(self, "application", "") or ""
+        if app.startswith("OrcaSlicer"):
+            return PLATE_GAP_ORCA
+        return PLATE_GAP_STUDIO
 
     def plate_origin(self, plate_id):
         """The world position of a plate's front-left corner, or None

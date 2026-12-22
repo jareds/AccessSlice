@@ -123,6 +123,95 @@ class ReplateTests(TwoPlateCase):
         self.assertAlmostEqual(obj["y"], 160.0, places=4)
 
 
+ORCA_SPECIMEN = (support.TEST_PROJECT.parent
+                 / "blind-benchy-x1c-built-by-accessslice-from-"
+                   "orcaslicer-presets.3mf")
+
+
+class OrcaPlateGridTests(unittest.TestCase):
+    """OrcaSlicer spaces plates a fifth of a plate apart (stride = width
+    x 1.2), not Studio's quarter (x 1.25). The committed Orca project
+    (256 mm X1C plate, stamped OrcaSlicer 2.4.2) with a second plate
+    added the way TwoPlateCase does it."""
+
+    def setUp(self):
+        self.sandbox = support.make_sandbox()
+        self.addCleanup(shutil.rmtree, self.sandbox, ignore_errors=True)
+        self.project = self.sandbox / "orca-two-plates.3mf"
+        shutil.copy2(ORCA_SPECIMEN, self.project)
+        support.add_empty_plate(self.project, "2")
+
+    def session(self):
+        return ProjectSession(self.project)
+
+    def test_an_orca_project_uses_orcas_plate_spacing(self):
+        s = self.session()
+        self.assertTrue(s.application.startswith("OrcaSlicer"))
+        grid = s.plate_grid()
+        self.assertTrue(grid["reliable"])
+        self.assertAlmostEqual(grid["stride"], 256 * 1.2)
+        origin2 = s.plate_origin("2")
+        self.assertAlmostEqual(origin2[0], 307.2)
+        self.assertAlmostEqual(origin2[1], 0.0)
+
+    def test_replate_centres_the_object_on_orcas_second_plate(self):
+        s = self.session()
+        oid = s.objects()[0]["id"]
+        self.assertTrue(s.stage_replate(oid, "2"))
+        s.save()
+        fresh = ProjectSession(self.project)
+        self.assertEqual(fresh.plate_of_object(oid), "2")
+        obj = fresh.objects()[0]
+        self.assertAlmostEqual(obj["x"], 307.2 + 128.0, places=4)
+        self.assertAlmostEqual(fresh.plate_grid()["stride"], 307.2)
+
+    def test_a_studio_project_keeps_studios_spacing(self):
+        # The same file without the OrcaSlicer stamp reads as Studio's.
+        entries = engine.load_entries(self.project)
+        model = entries[engine.MODEL_ENTRY].decode("utf-8")
+        model = model.replace('<metadata name="OrcaSlicer">2.4.2',
+                              '<metadata name="OrcaSlicer">')
+        entries[engine.MODEL_ENTRY] = model.encode("utf-8")
+        engine.save_entries(self.project, entries)
+        s = self.session()
+        self.assertFalse(s.application.startswith("OrcaSlicer"))
+        self.assertAlmostEqual(s.plate_grid()["stride"], 320.0)
+
+
+ORCA_THREE_PLATES = (support.TEST_PROJECT.parent
+                     / "blind-benchy-and-three-slabs-on-three-plates-"
+                       "built-by-orcaslicer-2.5.4.3mf")
+
+
+class RealOrcaMultiPlateTests(unittest.TestCase):
+    """Ground truth for Orca's spacing (2026-12-22): OrcaSlicer 2.5.4's
+    own command line arranged the Orca benchy project plus three
+    200 x 200 mm slabs (--arrange 1 --export-3mf), which spilled onto
+    three 256 mm plates. Orca put the slabs at x 335.2 (plate 2) and
+    y -279.2 (plate 3), each 28 mm in from its plate's corner: plate
+    origins 307.2 = 256 x 1.2 apart, two columns. Read straight from
+    disk, never modified."""
+
+    def test_the_grid_is_orcas(self):
+        s = ProjectSession(ORCA_THREE_PLATES)
+        self.assertEqual(s.application, "OrcaSlicer-2.5.4")
+        grid = s.plate_grid()
+        self.assertTrue(grid["reliable"])
+        self.assertAlmostEqual(grid["stride"], 307.2)
+        self.assertEqual(grid["cols"], 2)
+        self.assertEqual(s.plate_origin("2"), (307.2, 0.0))
+        self.assertEqual(s.plate_origin("3"), (0.0, -307.2))
+
+    def test_each_slab_sits_28_mm_into_its_own_plate(self):
+        s = ProjectSession(ORCA_THREE_PLATES)
+        objects = {o["id"]: o for o in s.objects()}
+        for oid, plate in (("4", "2"), ("6", "3")):
+            self.assertEqual(s.plate_of_object(oid), plate)
+            ox, oy = s.plate_origin(plate)
+            self.assertAlmostEqual(objects[oid]["x"] - ox, 28.0, places=3)
+            self.assertAlmostEqual(objects[oid]["y"] - oy, 28.0, places=3)
+
+
 class EmptyPlateTests(TwoPlateCase):
     """Removing empty plates (a user's send stopped on one, 2026-11)
     and the one-plate copy a single-plate slice is made from."""
