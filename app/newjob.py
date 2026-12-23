@@ -121,7 +121,7 @@ def remove_objects(project_path, objectids):
     ms = entries[engine.MODEL_SETTINGS_ENTRY].decode("utf-8")
     for oid in ids:
         ms = re.sub(r"[ \t]*<object id=\"" + re.escape(oid)
-                    + r"\">.*?</object>\n?", "", ms, flags=re.S)
+                    + r"\"[^>]*>.*?</object>\n?", "", ms, flags=re.S)
         ms = re.sub(r"[ \t]*<model_instance>\s*<metadata key=\"object_id\""
                     r" value=\"" + re.escape(oid)
                     + r"\"/>.*?</model_instance>\n?", "", ms, flags=re.S)
@@ -162,7 +162,7 @@ def mark_objects(project_path):
         count += 1
         text, oid = block.group(0), block.group(1)
         marked = f'<metadata key="name" value="{DONOR_MARKER}{oid}"/>'
-        head = re.match(r'<object id="[^"]*">', text)
+        head = re.match(r'<object id="[^"]*"[^>]*>', text)
         body = text[head.end():]
         # The object's own name comes before its first part; the parts
         # carry names too, and those stay as they are.
@@ -175,7 +175,7 @@ def mark_objects(project_path):
             named = "\n    " + marked + own
         return head.group(0) + named + rest
 
-    ms = re.sub(r'<object id="([^"]+)">.*?</object>', mark, ms,
+    ms = re.sub(r'<object id="([^"]+)"[^>]*>.*?</object>', mark, ms,
                 flags=re.S)
     entries[engine.MODEL_SETTINGS_ENTRY] = ms.encode("utf-8")
     engine.save_entries(project_path, entries)
@@ -202,6 +202,16 @@ def create_project(exe, donor_path, model_paths, target_path):
         marked_donor = staging / "donor.3mf"
         shutil.copy2(donor_path, marked_donor)
         donor_count = mark_objects(marked_donor)
+        # Marking must find every object, or the old project's objects
+        # come back unrecognised as part of the new one (an Orca 2.5
+        # object block AccessSlice did not read, 2026-12-22).
+        in_donor = len(ProjectSession(donor_path).objects())
+        if donor_count != in_donor:
+            raise ProjectError(
+                f"AccessSlice could read only {donor_count} of the "
+                f"{in_donor} objects in {donor_path.name}, so it cannot "
+                "build on that project safely. Use the guided way "
+                "further down the Start page, and please report it.")
 
         # The engine's command line refuses every STEP file (see
         # step_mesh), so STEP models go in as AccessSlice's own mesh.
@@ -224,11 +234,11 @@ def create_project(exe, donor_path, model_paths, target_path):
             for leftover in (out_name, "result.json"):
                 (staging / leftover).unlink(missing_ok=True)
             try:
-                build_job.run(cmd, cwd=str(staging),
-                              timeout=MERGE_TIMEOUT_S,
-                              stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL,
-                              stdin=subprocess.DEVNULL)
+                proc = build_job.run(cmd, cwd=str(staging),
+                                     timeout=MERGE_TIMEOUT_S,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL,
+                                     stdin=subprocess.DEVNULL)
             except subprocess.TimeoutExpired:
                 raise ProjectError(
                     "The slicer engine was still building the project "
@@ -250,6 +260,13 @@ def create_project(exe, donor_path, model_paths, target_path):
                 break
             except (OSError, ValueError):
                 result = None
+            # OrcaSlicer's command line writes no result.json at all
+            # (2.5.4, 2026-12-22: exit code 0 and the project written,
+            # every run). There, a clean exit with the project file is
+            # the success; a crash still exits non-zero.
+            if proc.returncode == 0 and (staging / out_name).is_file():
+                result = {"return_code": 0}
+                break
         if result is None:
             raise ProjectError(
                 "The slicer engine stopped unexpectedly "

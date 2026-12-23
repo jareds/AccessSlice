@@ -179,7 +179,7 @@ def object_names(model_settings_xml):
     """{object id: name} from model_settings.config."""
     names = {}
     for m in re.finditer(
-        r'<object id="(\d+)">.*?<metadata key="name" value="([^"]*)"',
+        r'<object id="(\d+)"[^>]*>.*?<metadata key="name" value="([^"]*)"',
         model_settings_xml,
         re.S,
     ):
@@ -210,7 +210,7 @@ def cmd_info(args):
             print(f"  rotation matrix: {' '.join(fmt_num(v) for v in rot)}")
 
     for m in re.finditer(
-        r'<object id="(\d+)">\s*<metadata key="name" value="[^"]*"/>\s*'
+        r'<object id="(\d+)"[^>]*>\s*<metadata key="name" value="[^"]*"/>\s*'
         r'<metadata key="extruder" value="(\d+)"/>',
         ms_xml,
     ):
@@ -333,7 +333,7 @@ def cmd_set_extruder(args):
     entries = load_entries(args.file)
     ms_xml = get_text(entries, MODEL_SETTINGS_ENTRY)
     pat = re.compile(
-        rf'(<object id="{args.objectid}">.*?<metadata key="extruder" value=")\d+(")',
+        rf'(<object id="{args.objectid}"[^>]*>.*?<metadata key="extruder" value=")\d+(")',
         re.S,
     )
     new_xml, count = pat.subn(rf"\g<1>{args.extruder}\g<2>", ms_xml)

@@ -94,7 +94,7 @@ def item_match(model_xml, objectid):
 
 def ms_object_block(ms_xml, objectid):
     return re.search(r'[ \t]*<object id="' + re.escape(objectid)
-                     + r'">.*?</object>\n?', ms_xml, re.S)
+                     + r'"[^>]*>.*?</object>\n?', ms_xml, re.S)
 
 
 def ms_instance_block(ms_xml, objectid):
@@ -243,8 +243,8 @@ def copy_bambu(dst, src, objectid, count, plate_id, name_fn):
         # --- model_settings: the object block
         if src_ms_obj:
             block = src_ms_obj.group(0)
-            block = block.replace(f'<object id="{objectid}">',
-                                  f'<object id="{new_build_id}">', 1)
+            block = re.sub(r'<object id="' + re.escape(objectid) + '"',
+                           f'<object id="{new_build_id}"', block, count=1)
             src_part_ids = re.findall(r'<part id="(\d+)"', block)
             for old_pid, new_mid in zip(src_part_ids, mesh_ids):
                 block = block.replace(f'<part id="{old_pid}"',
@@ -314,7 +314,7 @@ def remove_bambu(dst, objectid):
     model = re.sub(_ITEM_RE.format(oid=re.escape(objectid)), "", model)
     still_used = set(re.findall(r'p:path="([^"]+)"', model))
     ms = re.sub(r'[ \t]*<object id="' + re.escape(objectid)
-                + r'">.*?</object>\n?', "", ms, flags=re.S)
+                + r'"[^>]*>.*?</object>\n?', "", ms, flags=re.S)
     ms = re.sub(r'[ \t]*<model_instance>\s*<metadata key="object_id" '
                 r'value="' + re.escape(objectid)
                 + r'"/>.*?</model_instance>\n?', "", ms, flags=re.S)

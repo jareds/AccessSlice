@@ -707,9 +707,9 @@ def add_duplicate_object(project_path, new_id="102",
 
     ms = entries[engine.MODEL_SETTINGS_ENTRY].decode("utf-8")
     block = re.search(r"[ \t]*<object id=\"" + re.escape(orig_id)
-                      + r"\">.*?</object>\n?", ms, re.S)
-    copy = block.group(0).replace(f'<object id="{orig_id}">',
-                                  f'<object id="{new_id}">', 1)
+                      + r"\"[^>]*>.*?</object>\n?", ms, re.S)
+    copy = re.sub(r'<object id="' + re.escape(orig_id) + '"',
+                  f'<object id="{new_id}"', block.group(0), count=1)
     copy = re.sub(r'(key="name" value=")[^"]*(")',
                   rf"\g<1>{new_name}\g<2>", copy)
     ms = ms[:block.end()] + copy + ms[block.end():]
@@ -778,6 +778,10 @@ if behaviour == "crash-once":
         open("crashed-once", "w").close()
         sys.exit(3)
 shutil.copy2(fixture, out_name)
+# OrcaSlicer 2.5.4's command line: the project, exit code 0, and NO
+# result.json (measured 2026-12-22).
+if behaviour == "orca":
+    sys.exit(0)
 json.dump({"return_code": 0, "error_string": "Success."},
           open("result.json", "w"))
 '''

@@ -204,6 +204,90 @@ class CreateProjectTests(unittest.TestCase):
         self.assertFalse(target.exists())
 
 
+    def test_orcas_merge_without_result_json_succeeds(self):
+        # OrcaSlicer 2.5.4 writes the project and exits 0 but writes
+        # no result.json; that was read as four crashes in a row.
+        self.behaviour = "orca"
+        target = self.sandbox / "created.3mf"
+        newjob.create_project("fake.exe", self.donor, [self.model], target)
+        self.assertEqual([o["name"] for o in
+                          ProjectSession(target).objects()],
+                         ["second-model.stl"])
+
+    def test_a_donor_whose_objects_cannot_all_be_marked_is_refused(self):
+        # Before the merge, not after: unmarked donor objects would come
+        # back looking like the user's new model.
+        target = self.sandbox / "created.3mf"
+        real = newjob.mark_objects
+        newjob.mark_objects = lambda path: real(path) - 1
+        try:
+            with self.assertRaises(ProjectError) as ctx:
+                newjob.create_project("fake.exe", self.donor,
+                                      [self.model], target)
+        finally:
+            newjob.mark_objects = real
+        self.assertIn("could read only 0 of the 1 objects",
+                      str(ctx.exception))
+        self.assertFalse(target.exists())
+
+
+ORCA_25 = (support.TEST_PROJECT.parent / "blind-benchy-and-three-slabs-on-"
+           "three-plates-built-by-orcaslicer-2.5.4.3mf")
+
+
+class Orca25ObjectBlockTests(unittest.TestCase):
+    """OrcaSlicer 2.5 writes <object id="2" auto_drop="1"> in
+    model_settings.config, where Studio and Orca 2.4 write
+    <object id="2">. Read exactly, its objects had no names, could not
+    be marked, and every merge brought the donor's objects back."""
+
+    def setUp(self):
+        self.sandbox = support.make_sandbox()
+        self.addCleanup(shutil.rmtree, self.sandbox, ignore_errors=True)
+        self.project = self.sandbox / "orca25.3mf"
+        shutil.copy2(ORCA_25, self.project)
+
+    def test_the_specimen_has_the_extra_attribute(self):
+        import edit_bambu_3mf as engine
+        ms = engine.load_entries(self.project)[
+            engine.MODEL_SETTINGS_ENTRY].decode("utf-8")
+        self.assertIn('<object id="2" auto_drop="1">', ms)
+
+    def test_names_and_extruders_are_read(self):
+        objects = ProjectSession(self.project).objects()
+        self.assertEqual(len(objects), 4)
+        self.assertNotIn("(unnamed object)", [o["name"] for o in objects])
+        self.assertTrue(all(o["extruder"] for o in objects))
+
+    def test_marking_and_removing_find_every_object(self):
+        self.assertEqual(newjob.mark_objects(self.project), 4)
+        session = ProjectSession(self.project)
+        self.assertTrue(all(o["name"].startswith(newjob.DONOR_MARKER)
+                            for o in session.objects()))
+        ids = [o["id"] for o in session.objects()]
+        newjob.remove_objects(self.project, ids[1:])
+        import edit_bambu_3mf as engine
+        ms = engine.load_entries(self.project)[
+            engine.MODEL_SETTINGS_ENTRY].decode("utf-8")
+        self.assertEqual(ms.count("<object id="), 1)
+        self.assertEqual(len(ProjectSession(self.project).objects()), 1)
+
+    def test_copies_keep_names_and_counts(self):
+        s = ProjectSession(self.project)
+        first = s.objects()[0]
+        s.stage_copy(first["id"], 2)
+        s.save()
+        names = [o["name"] for o in ProjectSession(self.project).objects()]
+        self.assertEqual(len(names), 6)
+        self.assertIn(first["name"] + " (copy 2)", names)
+
+    def test_the_engine_reads_names_too(self):
+        import edit_bambu_3mf as engine
+        ms = engine.load_entries(self.project)[
+            engine.MODEL_SETTINGS_ENTRY].decode("utf-8")
+        self.assertEqual(len(engine.object_names(ms)), 4)
+
+
 class MarkObjectsTests(unittest.TestCase):
 
     def test_every_object_is_marked_and_parts_keep_their_names(self):

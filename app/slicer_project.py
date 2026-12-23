@@ -293,7 +293,7 @@ class ProjectSession:
         # per-object overrides are inserted between name and extruder by
         # Studio (alphabetical), so parse each block order-independently.
         extruders = {}
-        for m in re.finditer(r'<object id="(\d+)">(.*?)</object>',
+        for m in re.finditer(r'<object id="(\d+)"[^>]*>(.*?)</object>',
                              self.ms_xml, re.S):
             head = m.group(2).split("<part", 1)[0]
             e = re.search(r'<metadata key="extruder" value="(\d+)"/>',
@@ -321,7 +321,8 @@ class ProjectSession:
         per-object setting overrides live (verified against a real
         Studio-saved specimen, 2026-08-27)."""
         xml = self.ms_xml if xml is None else xml
-        m = re.search(rf'<object id="{objectid}">(.*?)</object>', xml, re.S)
+        m = re.search(rf'<object id="{objectid}"[^>]*>(.*?)</object>', xml,
+                      re.S)
         if not m:
             return None, ""
         return m, m.group(1).split("<part", 1)[0]
