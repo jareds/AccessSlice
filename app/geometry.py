@@ -421,6 +421,75 @@ def _shelf_layout(sizes, plate_w, plate_d, gap, margin, keepout):
             for i in range(len(sizes))]
 
 
+_FIT_EPS = 1e-6
+
+
+def find_free_spots(occupied, sizes, plate_w, plate_d, gap=ARRANGE_GAP_MM,
+                    margin=ARRANGE_MARGIN_MM, keepout=None):
+    """Spots for new footprints in the free space of a plate, leaving
+    everything already there where it is.
+
+    occupied: [(x0, y0, x1, y1)] plate-local rectangles already taken
+    (front-left corner of the plate is 0,0). sizes: [(width, depth)]
+    of the new footprints. Returns their plate-local (cx, cy) centres
+    in the SAME order, None for each that has no room.
+
+    The first free position wins, front to back, then left to right:
+    candidates are the margin and the far edge of every rectangle plus
+    the gap, on each axis. If a spot exists for a rectangle, sliding it
+    left and forward until it touches something lands on one of those
+    candidates, so this finds it. Bigger new footprints are placed
+    first, and each one placed counts as taken for the next. As in
+    arrange_rects, the edge margin is a preference: a footprint that
+    has no room inside it is tried against the plate edges. A gap of
+    exactly `gap` is accepted (rounding). keepout is an excluded
+    front-left corner, kept clear by half a gap as arrange_rects does.
+    """
+    taken = [(x0, y0, x1, y1, gap) for x0, y0, x1, y1 in occupied]
+    if keepout:
+        taken.append((0.0, 0.0, keepout[0], keepout[1], gap / 2))
+    order = sorted(range(len(sizes)),
+                   key=lambda i: sizes[i][0] * sizes[i][1], reverse=True)
+    result = [None] * len(sizes)
+    for i in order:
+        w, d = sizes[i]
+        spot = None
+        for edge in ((margin, 0.0) if margin > 0 else (0.0,)):
+            spot = _first_free(taken, w, d, plate_w, plate_d, edge)
+            if spot is not None:
+                break
+        if spot is None:
+            continue
+        x, y = spot
+        taken.append((x, y, x + w, y + d, gap))
+        result[i] = (x + w / 2, y + d / 2)
+    return result
+
+
+def _first_free(taken, w, d, plate_w, plate_d, edge):
+    """The front-most, then left-most, free corner for a w x d
+    rectangle inside [edge, plate - edge], or None."""
+    if w > plate_w - 2 * edge + _FIT_EPS or d > plate_d - 2 * edge + _FIT_EPS:
+        return None
+    xs = sorted({edge} | {x1 + g for _x0, _y0, x1, _y1, g in taken})
+    ys = sorted({edge} | {y1 + g for _x0, _y0, _x1, y1, g in taken})
+    for y in ys:
+        if y < edge - _FIT_EPS:
+            continue          # a part hanging off the front
+        if y + d > plate_d - edge + _FIT_EPS:
+            break
+        for x in xs:
+            if x < edge - _FIT_EPS:
+                continue
+            if x + w > plate_w - edge + _FIT_EPS:
+                break
+            if all(x >= x1 + g - _FIT_EPS or x + w <= x0 - g + _FIT_EPS
+                   or y >= y1 + g - _FIT_EPS or y + d <= y0 - g + _FIT_EPS
+                   for x0, y0, x1, y1, g in taken):
+                return (x, y)
+    return None
+
+
 # ------------------------------------------------- overhang measuring
 
 

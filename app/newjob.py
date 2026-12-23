@@ -52,6 +52,7 @@ import build_job
 import step_mesh
 from slicer_project import ProjectError, ProjectSession
 import edit_bambu_3mf as engine  # noqa: E402 (slicer_project adds tools/)
+import object_ops  # noqa: E402 (needs tools/ too)
 
 # Model formats Bambu Studio's importer takes; STL is the proven one.
 MODEL_SUFFIXES = {".stl", ".step", ".stp", ".obj"}
@@ -182,6 +183,43 @@ def mark_objects(project_path):
     return count
 
 
+def single_plate_donor(project_path):
+    """Cut a donor copy down to one object on plate 1, centred, with
+    every other plate gone. A one-plate donor is left alone. Returns
+    whether it was cut."""
+    session = ProjectSession(project_path)
+    plates = session.plates()
+    if len(plates) <= 1:
+        return False
+    objects = session.objects()
+    on_first = plates[0]["object_ids"]
+    keep = on_first[0] if on_first else objects[0]["id"]
+    size = session.plate_size() or (0.0, 0.0)
+    remove_objects(project_path, [o["id"] for o in objects
+                                  if o["id"] != keep])
+    entries = engine.load_entries(project_path)
+    ms = entries[engine.MODEL_SETTINGS_ENTRY].decode("utf-8")
+    first_id = object_ops.plate_ids(ms)[0]
+    if keep not in on_first:
+        ms = object_ops.move_instance_bambu(ms, keep, first_id)
+    for pid in object_ops.plate_ids(ms)[1:]:
+        m = object_ops.plate_block_match(ms, pid)
+        start = ms.rfind("\n", 0, m.start()) + 1
+        ms = ms[:start] + ms[m.end():].lstrip(" ").removeprefix("\n")
+    entries[engine.MODEL_SETTINGS_ENTRY] = ms.encode("utf-8")
+    model = entries[engine.MODEL_ENTRY].decode("utf-8")
+    entries[engine.MODEL_ENTRY] = object_ops.set_item_translation(
+        model, keep, size[0] / 2, size[1] / 2).encode("utf-8")
+    for name in [n for n in entries
+                 if re.match(r"Metadata/(plate|plate_no_light|top|pick)_"
+                             r"(\d+)(_small)?\.(png|json|gcode|gcode\.md5)$",
+                             n)
+                 and not re.search(r"_1(_small)?\.", n)]:
+        del entries[name]
+    engine.save_entries(project_path, entries)
+    return True
+
+
 def create_project(exe, donor_path, model_paths, target_path):
     """Create target_path from the models, on the donor's settings.
 
@@ -212,6 +250,14 @@ def create_project(exe, donor_path, model_paths, target_path):
                 f"{in_donor} objects in {donor_path.name}, so it cannot "
                 "build on that project safely. Use the guided way "
                 "further down the Start page, and please report it.")
+
+        # A donor with several plates would hand its empty plates on
+        # to the new project, and the engine places the model on one
+        # of them (plate 4 of 6, from a 13-plate donor - 2026-12-23).
+        # Only its settings are wanted: one object on one plate is
+        # enough.
+        if single_plate_donor(marked_donor):
+            donor_count = 1
 
         # The engine's command line refuses every STEP file (see
         # step_mesh), so STEP models go in as AccessSlice's own mesh.

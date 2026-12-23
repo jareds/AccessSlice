@@ -2258,6 +2258,7 @@ def render_placement_tab(session, msg=None):
     how many more (they are laid out with the rest of the plate{", spilling onto new plates when they do not fit" if plates_ok else ""}){esc(copies_note)}</label>
     <input type="text" inputmode="numeric" id="f-copies__{esc(o['id'])}"
            name="copies__{esc(o['id'])}" value="1" size="4">
+    {_keep_checkbox(f"copy__{o['id']}", "copies")}
     <button name="copy" value="{esc(o['id'])}">Make the copies of
     {esc(o['name'])}</button>
   </div>
@@ -2326,6 +2327,7 @@ def render_placement_tab(session, msg=None):
     <input type="text" id="f-addmodel__{esc(pid)}" name="addmodel__{esc(pid)}"
            value="" size="60">
     {browse_button(f"f-addmodel__{pid}", "model", "the model file")}
+    {_keep_checkbox(f"add__{pid}", "model")}
     <button name="add_model" value="{esc(pid)}">Add the model file to
     this plate</button>
   </div>"""
@@ -2383,6 +2385,7 @@ def render_placement_tab(session, msg=None):
 {_empty_plates_html(session, "/project/placement")}
 <p>{esc(auto_note)}</p>
 <form method="post" action="/project/placement">
+  <input type="hidden" name="keep_sent" value="1">
   {rows}
   <button class="primary" id="btn-apply-placement">Apply changes on this
   tab</button>
@@ -2392,6 +2395,21 @@ def render_placement_tab(session, msg=None):
 </div>"""
     return _editor_page(session, "placement", inner, msg=msg, wide=True,
                         scripts=("three.min.js", "viewport.js"))
+
+
+def _keep_checkbox(control, what):
+    """The append-only checkbox beside an add or copy button. Ticked:
+    the new objects go into the free space and nothing already on the
+    plate moves. The form's hidden keep_sent field lets the server tell
+    an unticked box (which sends nothing) from a request without one."""
+    hint = ("the copies go into the free space" if what == "copies"
+            else "the model goes into the free space")
+    return f"""<span class="keep-existing">
+    <input type="checkbox" id="f-keep_{esc(control)}"
+           name="keep_{esc(control)}" value="1" checked>
+    <label for="f-keep_{esc(control)}">Keep the parts already on the
+    plate where they are ({hint}; untick to lay out the whole plate
+    again)</label></span>"""
 
 
 def _view_panel(session):

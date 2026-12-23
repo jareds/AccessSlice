@@ -231,6 +231,69 @@ class CreateProjectTests(unittest.TestCase):
         self.assertFalse(target.exists())
 
 
+class SinglePlateDonorTests(unittest.TestCase):
+    """A donor with several plates handed its empty plates on to the
+    new project, and the engine put the model on one of them (plate 4
+    of 6 - 2026-12-23)."""
+
+    def setUp(self):
+        self.sandbox = support.make_sandbox()
+        self.addCleanup(shutil.rmtree, self.sandbox, ignore_errors=True)
+
+    def _two_plate_project(self, name):
+        path = support.copy_test_project(self.sandbox, name=name)
+        support.add_duplicate_object(path)
+        s = ProjectSession(path)
+        s.stage_new_plate(s.objects()[1]["id"])
+        s.save()
+        self.assertEqual(len(ProjectSession(path).plates()), 2)
+        return path
+
+    def test_a_multi_plate_donor_copy_is_cut_to_one_plate(self):
+        path = self._two_plate_project("donor.3mf")
+        self.assertTrue(newjob.single_plate_donor(path))
+        s = ProjectSession(path)
+        self.assertEqual([p["id"] for p in s.plates()], ["1"])
+        self.assertEqual(len(s.objects()), 1)
+        self.assertEqual(s.plates()[0]["object_ids"], [s.objects()[0]["id"]])
+        import edit_bambu_3mf as engine
+        self.assertEqual(engine.verify(path, list(engine.load_entries(path))),
+                         [])
+
+    def test_a_one_plate_donor_is_left_alone(self):
+        path = support.copy_test_project(self.sandbox)
+        before = path.read_bytes()
+        self.assertFalse(newjob.single_plate_donor(path))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_a_new_job_on_a_multi_plate_donor_has_one_plate(self):
+        donor = self._two_plate_project("donor.3mf")
+        before = donor.read_bytes()
+        merged = support.copy_test_project(self.sandbox, name="merged.3mf")
+        newjob.mark_objects(merged)
+        support.add_duplicate_object(merged)
+        script = support.make_fake_merge(self.sandbox)
+        model = self.sandbox / "second-model.stl"
+        model.write_bytes(b"solid fake")
+        original = newjob.build_merge_command
+        seen = []
+
+        def command(exe, donor_copy, models, out):
+            seen.append(len(ProjectSession(donor_copy).plates()))
+            return [sys.executable, str(script), str(merged), out, "success"]
+        newjob.build_merge_command = command
+        self.addCleanup(setattr, newjob, "build_merge_command", original)
+        target = self.sandbox / "created.3mf"
+        newjob.create_project("fake.exe", donor, [model], target)
+        self.assertEqual(seen, [1], "the engine is handed a one-plate donor")
+        self.assertEqual(donor.read_bytes(), before, "the user's file is "
+                         "never touched")
+        s = ProjectSession(target)
+        self.assertEqual(len(s.plates()), 1)
+        self.assertEqual([o["name"] for o in s.objects()],
+                         ["second-model.stl"])
+
+
 ORCA_25 = (support.TEST_PROJECT.parent / "blind-benchy-and-three-slabs-on-"
            "three-plates-built-by-orcaslicer-2.5.4.3mf")
 

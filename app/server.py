@@ -210,6 +210,40 @@ def launch_slicer(config, file_path=None):
     online.count("slicer_opened")
 
 
+def _appended_message(what, plate_id, placements, copies=False):
+    """The message for an append-only add or copy: where the new
+    objects went, and that nothing else moved (PLAN.md's wording)."""
+    on_plate = sum(1 for k, _x, _y in placements if not isinstance(k, tuple))
+    spilled = len(placements) - on_plate
+    plate_id = next((k for k, _x, _y in placements
+                     if not isinstance(k, tuple)), plate_id)
+    new_plates = len({k for k, _x, _y in placements if isinstance(k, tuple)})
+    plates_word = ("a new plate" if new_plates == 1
+                   else f"{new_plates} new plates")
+    tail = " Nothing else moves."
+    if copies:
+        if not spilled:
+            where = f"on plate {plate_id}"
+        elif not on_plate:
+            where = (f"on {plates_word}, because there is no free space "
+                     f"for them on plate {plate_id}")
+        else:
+            where = f"{on_plate} on plate {plate_id} and {spilled} on {plates_word}"
+        return (f"Staged {what}: {where}, when you save.{tail}"
+                + (" To cancel, discard them on Review changes."
+                   if spilled else ""))
+    if not spilled:
+        return (f"Staged: {what} will be added to plate {plate_id} when "
+                f"you save.{tail}")
+    if not on_plate:
+        return (f"Staged: {what} does not fit in the free space on plate "
+                f"{plate_id}, so it will go on {plates_word} when you "
+                f"save.{tail} To cancel, discard it on Review changes.")
+    return (f"Staged: {what} - {on_plate} part(s) will be added to plate "
+            f"{plate_id} and {spilled} go on {plates_word} when you "
+            f"save.{tail} To cancel, discard it on Review changes.")
+
+
 def device_plan(config, machine):
     """What a send must do about the slicer's Device-page printer.
 
@@ -2580,16 +2614,35 @@ class Handler(BaseHTTPRequestHandler):
         """Copies, removal, adding a model file, and the arrange that
         spills onto new plates - all staged, all reviewable."""
         names = {o["id"]: o["name"] for o in session.objects()}
+
+        def keep(control):
+            # The page sends keep_sent with every press, so an unticked
+            # box (which sends nothing) reads as "off", never as "not
+            # asked". Requests without it keep the old behaviour.
+            return (field("keep_sent") == "1"
+                    and field(f"keep_{control}") == "1")
+
         try:
             if field("copy"):
                 oid = field("copy")
+                keep_existing = keep(f"copy__{oid}")
                 count, notes = session.stage_copy(
-                    oid, field(f"copies__{oid}", "1") or "1")
+                    oid, field(f"copies__{oid}", "1") or "1",
+                    keep_existing=keep_existing)
                 plural = "copies" if count != 1 else "copy"
-                msg = (f"Staged {count} {plural} of "
-                       f"{names.get(oid, 'the object')}, laid out with "
-                       "the rest of the plate. They appear as objects "
-                       "after you save." + "".join(" " + n for n in notes))
+                name = names.get(oid, "the object")
+                if keep_existing:
+                    change = [c for c in session.pending
+                              if c["kind"] == "copy"][-1]
+                    msg = _appended_message(
+                        f"{count} {plural} of {name}",
+                        session.plate_of_object(oid) or "1",
+                        change["placements"], copies=True)
+                else:
+                    msg = (f"Staged {count} {plural} of {name}, laid out "
+                           "with the rest of the plate. They appear as "
+                           "objects after you save.")
+                msg += "".join(" " + n for n in notes)
             elif field("remove"):
                 oid = field("remove")
                 if session.stage_remove(oid):
@@ -2607,12 +2660,23 @@ class Handler(BaseHTTPRequestHandler):
                     raise ProjectError("Type the model file's full path "
                                        "first.")
                 config = config_store.load()
+                keep_existing = keep(f"add__{pid}")
                 added, notes = session.stage_add_model(
                     path, config.get("slicer_exe"),
-                    None if pid == "all" else pid)
-                msg = ("Staged: " + ", ".join(added) + " will be added "
-                       "and laid out with the rest of the plate when "
-                       "you save." + "".join(" " + n for n in notes))
+                    None if pid == "all" else pid,
+                    keep_existing=keep_existing)
+                if keep_existing:
+                    change = [c for c in session.pending
+                              if c["kind"] == "add_model"][-1]
+                    plate_id = (session.plates()[0]["id"]
+                                if pid == "all" else pid)
+                    msg = _appended_message(", ".join(added), plate_id,
+                                            change["placements"])
+                else:
+                    msg = ("Staged: " + ", ".join(added) + " will be "
+                           "added and laid out with the rest of the "
+                           "plate when you save.")
+                msg += "".join(" " + n for n in notes)
             else:
                 pid = field("arrange_spill")
                 staged, notes = session.stage_arrange_spill(

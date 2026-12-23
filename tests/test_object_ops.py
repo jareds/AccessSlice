@@ -535,6 +535,47 @@ class PlacementRoutes(unittest.TestCase):
         self.assertIn("second-model.stl", body)
         self.assertEqual(len(server.state["session"].objects()), 2)
 
+    def test_keep_in_place_boxes_are_labelled_and_ticked(self):
+        _s, _h, body = request("GET", "/project/placement")
+        self.assertIn('<input type="hidden" name="keep_sent" value="1">', body)
+        for control in ("copy__2", "add__1"):
+            self.assertRegex(
+                body, r'<input type="checkbox" id="f-keep_' + control
+                + r'"\s+name="keep_' + control + r'" value="1" checked>')
+            self.assertIn(f'<label for="f-keep_{control}">Keep the parts '
+                          "already on the\n    plate where they are", body)
+
+    def test_a_ticked_box_keeps_the_plate_and_says_so(self):
+        status, headers, _b = request("POST", "/project/placement", {
+            "copy": "2", "copies__2": "2", "keep_sent": "1",
+            "keep_copy__2": "1"})
+        self.assertEqual(status, 303)
+        self.assertIn("Staged 2 copies of blind-Benchy.stl: on plate 1, "
+                      "when you save. Nothing else moves.", msg_of(headers))
+        session = server.state["session"]
+        self.assertEqual([c["kind"] for c in session.pending], ["copy"])
+        _s, _h, body = request("GET", "/project/review")
+        self.assertIn("2 more, in the free space on plate 1", body)
+
+    def test_spilled_copies_are_counted_in_the_message(self):
+        _s, headers, _b = request("POST", "/project/placement", {
+            "copy": "2", "copies__2": "20", "keep_sent": "1",
+            "keep_copy__2": "1"})
+        change = server.state["session"].pending[-1]
+        on_plate = sum(1 for k, _x, _y in change["placements"] if k == "1")
+        self.assertIn(f"Staged 20 copies of blind-Benchy.stl: {on_plate} on "
+                      f"plate 1 and {20 - on_plate} on a new plate, when you "
+                      "save. Nothing else moves. To cancel, discard them on "
+                      "Review changes.", msg_of(headers))
+
+    def test_an_unticked_box_lays_the_plate_out_again(self):
+        # keep_sent with no box: unticked, not "not asked".
+        _s, headers, _b = request("POST", "/project/placement", {
+            "copy": "2", "copies__2": "2", "keep_sent": "1"})
+        self.assertIn("laid out with the rest of the plate", msg_of(headers))
+        self.assertIn("move", [c["kind"] for c in
+                               server.state["session"].pending])
+
     def test_empty_model_path_is_asked_for(self):
         status, headers, _b = request("POST", "/project/placement", {
             "add_model": "1", "addmodel__1": ""})

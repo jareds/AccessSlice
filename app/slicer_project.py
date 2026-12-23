@@ -2041,6 +2041,117 @@ class ProjectSession:
                 staged += 1
         return staged
 
+    # -------------------------------------------- append only (keep)
+
+    def _staged_sizes(self, change):
+        """(width, depth) of each new object a staged copy or added
+        model places. Stored with the change since append-only adding;
+        worked out again for a change staged without them."""
+        if change.get("sizes"):
+            return [tuple(s) for s in change["sizes"]]
+        if change["kind"] == "copy":
+            return [self._footprint(change["objectid"])[0]] * change["count"]
+        try:
+            src = self._open_source(Path(change["source"]))
+            return [src._footprint(sid)[0] for sid in change["source_ids"]]
+        except Exception:  # noqa: BLE001 - the import file vanished
+            return [(50.0, 50.0)] * len(change["placements"])
+
+    def _occupied_rects(self, plate_key):
+        """Plate-local rectangles (x0, y0, x1, y1) taken on one plate -
+        an existing plate id or a ("new", slot) key - once everything
+        staged is saved: saved objects at their staged positions (moves
+        and plate moves included), and staged copies and added models.
+        Objects staged for removal or moved away take no room."""
+        origin = self.effective_origin(plate_key)
+        if origin is None:
+            raise ProjectError(
+                "The plate layout of this project could not be read "
+                "reliably, so the free space on a plate cannot be found.")
+        plates = self.plates()
+        plate_of = {oid: p["id"] for p in plates for oid in p["object_ids"]}
+        for c in self.pending:
+            if c["kind"] == "replate":
+                plate_of[c["objectid"]] = c["target"]
+            elif c["kind"] == "replate_new":
+                plate_of[c["objectid"]] = ("new", c["slot"])
+        only = plates[0]["id"] if len(plates) == 1 else None
+        removed = self.removed_ids()
+        rects = []
+        for o in self.objects():
+            where = plate_of.get(o["id"], only)
+            if o["id"] in removed or where != plate_key:
+                continue
+            eff = self.effective_item_nums(o["id"])
+            if not eff:
+                continue
+            (w, d), off, _note = self._footprint(o["id"])
+            cx = eff[9] + off[0] - origin[0]
+            cy = eff[10] + off[1] - origin[1]
+            rects.append((cx - w / 2, cy - d / 2, cx + w / 2, cy + d / 2))
+        for c in self.pending:
+            if c["kind"] not in ("copy", "add_model"):
+                continue
+            for (key, cx, cy), (w, d) in zip(c["placements"],
+                                             self._staged_sizes(c)):
+                if key == plate_key:
+                    rects.append((cx - w / 2, cy - d / 2,
+                                  cx + w / 2, cy + d / 2))
+        return rects
+
+    def _plan_append(self, plate_id, extra_sizes):
+        """Spots for new footprints only - nothing already there moves.
+        Each goes into the free space on plate_id; what has no room
+        there goes onto new plates (refused on a single bed). Returns
+        (per-item [(plate_key, lx, ly)], notes)."""
+        size = self.plate_size()
+        if not size:
+            raise ProjectError(
+                "The plate size of this printer profile could not be "
+                "read, so automatic placing is unavailable.")
+        keepout = self._front_left_keepout()
+        sizes = [s for _n, s in extra_sizes]
+        spots = geometry.find_free_spots(
+            self._occupied_rects(plate_id), sizes, size[0], size[1],
+            keepout=keepout)
+        placements = [None if spot is None else (plate_id,) + tuple(spot)
+                      for spot in spots]
+        left = [i for i, spot in enumerate(spots) if spot is None]
+        if left:
+            names = [extra_sizes[i][0] for i in left]
+            if not self.supports_plates:
+                raise ProjectError(
+                    f"{' and '.join(sorted(set(names)))} does not fit in the "
+                    "free space on the bed with "
+                    f"{geometry.ARRANGE_GAP_MM:g} mm of air around it, and "
+                    "this slicer has a single bed. Nothing was staged. "
+                    "Remove or move something, or untick Keep the parts "
+                    "already on the plate where they are, so everything "
+                    "is laid out again.")
+            # New plates are filled the same way: front left first, so
+            # what is added to them later finds the room in one piece.
+            slot = self._new_slot()
+            while left:
+                spots = geometry.find_free_spots(
+                    [], [sizes[i] for i in left], size[0], size[1],
+                    keepout=keepout)
+                if all(spot is None for spot in spots):
+                    i = left[0]
+                    raise ProjectError(
+                        f"A footprint of {sizes[i][0]:g} by {sizes[i][1]:g} "
+                        f"mm does not fit a {size[0]:g} by {size[1]:g} mm "
+                        "plate at all. " + self._size_sentence(
+                            [extra_sizes[i] for i in left], size))
+                for i, spot in zip(left, spots):
+                    if spot is not None:
+                        placements[i] = (("new", slot), spot[0], spot[1])
+                left = [i for i, spot in zip(left, spots) if spot is None]
+                slot += 1
+        notes = self.edge_notes(
+            [(n, s, (cx, cy)) for (n, s), (_k, cx, cy)
+             in zip(extra_sizes, placements)], size)
+        return placements, notes
+
     def stage_arrange_spill(self, plate_id=None):
         """Arrange one plate, moving what does not fit onto new plates.
         Returns (staged count, notes)."""
@@ -2056,10 +2167,12 @@ class ProjectSession:
         staged = self._stage_member_placements(members, placements, offsets)
         return staged, notes
 
-    def stage_copy(self, objectid, count):
+    def stage_copy(self, objectid, count, keep_existing=False):
         """Stage `count` copies of an object, laid out with the rest of
         its plate (spilling onto new plates where the format allows).
-        Returns (copies, notes)."""
+        keep_existing: append only - the copies go into the free space
+        and nothing already on the plate moves; copies without room go
+        onto new plates. Returns (copies, notes)."""
         try:
             count = int(str(count).strip())
         except ValueError:
@@ -2102,21 +2215,35 @@ class ProjectSession:
         start = (max(taken) if taken else 0) + 1
         copy_names = [f"{base} (copy {start + k})" for k in range(count)]
         extra = [(n, (w, d)) for n in copy_names]
-        placements, offsets, notes = self._plan_layout(
-            plate_id, members, extra, spill=True)
+        if keep_existing:
+            copy_places, notes = self._plan_append(plate_id, extra)
+        else:
+            placements, offsets, notes = self._plan_layout(
+                plate_id, members, extra, spill=True)
+            self._stage_member_placements(
+                members, placements[:len(members)], offsets)
+            copy_places = placements[len(members):]
         if note:
             notes.append(note)
-        self._stage_member_placements(
-            members, placements[:len(members)], offsets)
-        copy_places = placements[len(members):]
         new_plates = len({k for k, _x, _y in copy_places
                           if isinstance(k, tuple)})
+        spilled = sum(1 for k, _x, _y in copy_places if isinstance(k, tuple))
+        if keep_existing:
+            plates_word = ("1 new plate" if new_plates == 1
+                           else f"{new_plates} new plates")
+            new = (f"{count} more, in the free space on plate {plate_id}"
+                   if not spilled else
+                   f"{count} more: {count - spilled} on plate {plate_id} "
+                   f"and {spilled} on {plates_word}")
+        else:
+            new = (f"{count} more, placed by arranging"
+                   + (f" ({new_plates} on new plates)" if new_plates else ""))
         self.pending.append({
             "kind": "copy", "objectid": objectid, "count": count,
-            "names": copy_names,
+            "names": copy_names, "sizes": [(w, d)] * count,
             "placements": copy_places, "offset": offset,
-            "old": "1 of it", "new": f"{count} more, placed by arranging"
-            + (f" ({new_plates} on new plates)" if new_plates else ""),
+            "keep_existing": bool(keep_existing),
+            "old": "1 of it", "new": new,
             "label": f"Copies of {name}"})
         return count, notes
 
@@ -2160,11 +2287,14 @@ class ProjectSession:
     def _open_source(self, path):
         return type(self)(path)
 
-    def stage_add_model(self, model_path, exe, plate_id=None):
+    def stage_add_model(self, model_path, exe, plate_id=None,
+                        keep_existing=False):
         """Stage adding a model file's object(s) to a plate. The
         slicer's importer runs now (so a bad file is heard about
         right away); the objects are copied in at save time.
-        Returns (names, notes)."""
+        keep_existing: append only - the new objects go into the free
+        space and nothing already on the plate moves; what has no room
+        goes onto new plates. Returns (names, notes)."""
         model_path = Path(str(model_path).strip().strip('"'))
         if not model_path.is_file():
             raise ProjectError(f"The model file {model_path} was not "
@@ -2189,18 +2319,30 @@ class ProjectSession:
             (w, d), off, _note = src._footprint(o["id"])
             extra.append((o["name"], (w, d)))
             offsets_src.append(off)
-        placements, offsets, notes = self._plan_layout(
-            plate_id, members, extra, spill=True)
-        self._stage_member_placements(
-            members, placements[:len(members)], offsets)
-        new_places = placements[len(members):]
+        try:
+            if keep_existing:
+                new_places, notes = self._plan_append(plate_id, extra)
+            else:
+                placements, offsets, notes = self._plan_layout(
+                    plate_id, members, extra, spill=True)
+        except ProjectError:
+            # Nothing is staged, so the import file has no use.
+            Path(source).unlink(missing_ok=True)
+            raise
+        if not keep_existing:
+            self._stage_member_placements(
+                members, placements[:len(members)], offsets)
+            new_places = placements[len(members):]
         self.pending.append({
             "kind": "add_model", "source": str(source),
             "source_ids": [o["id"] for o in src_objs],
             "names": [o["name"] for o in src_objs],
+            "sizes": [s for _n, s in extra],
             "offsets": offsets_src, "placements": new_places,
+            "keep_existing": bool(keep_existing),
             "old": "not in the project",
-            "new": "added and placed by arranging",
+            "new": ("added in the free space" if keep_existing
+                    else "added and placed by arranging"),
             "label": f"Add {model_path.name}"})
         return [o["name"] for o in src_objs], notes
 
